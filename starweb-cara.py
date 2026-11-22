@@ -1,6 +1,7 @@
 # StarWeb-CARA: Conjunction Assessment and Collision Risk Analysis
 # Altay ÇAVUŞ — Space Sciences and Technologies, 2026
 
+import json
 import math
 import time
 from datetime import datetime, timezone
@@ -13,10 +14,12 @@ import plotly.graph_objects as go
 import requests
 import spacetrack.operators as op
 import streamlit as st
+import streamlit.components.v1 as components
 from PIL import Image
 from scipy.integrate import dblquad
 from scipy.stats import norm
 from skyfield.api import EarthSatellite, load, wgs84
+from skyfield.framelib import itrs
 from spacetrack import SpaceTrackClient
 
 # ================================================================================
@@ -633,166 +636,236 @@ def fig_orbital_elements_radar(elems_list):
     fig.update_layout(**DARK, height=320, xaxis=dict(title="Inclination i (°)", gridcolor="#1a2740", zeroline=False, tickfont=dict(size=9)), yaxis=dict(title="Altitude (km)", gridcolor="#1a2740", zeroline=False, tickfont=dict(size=9)), title=dict(text="Orbital Space — Altitude / Inclination Distribution", font=dict(size=11, family="Barlow Condensed", color="#00c8ff"), x=0.01), margin=dict(l=10, r=10, t=35, b=10), showlegend=False)
     return fig
 
-def fig_animated_conjunction(sat_a, sat_b, window_hrs=6, show_orbits=True, show_tca=True, center_tt=None, frame_duration=60):
-    if ts is None: return go.Figure(), 0, 0.0, np.array([0.0]), np.array([0.0]), 0.0
+@st.cache_data(show_spinner=False, ttl=60)
+def compute_live_sim_data(_sat_a, _sat_b, key, window_hrs=6, center_tt=None):
+    if ts is None or _sat_a is None or _sat_b is None:
+        raise ValueError("Two valid satellites and a timescale are required.")
+    if not np.isfinite(window_hrs) or not 0 < window_hrs <= 48:
+        raise ValueError("Simulation window must be between 0 and 48 hours.")
+    if center_tt is not None and not np.isfinite(center_tt):
+        raise ValueError("Simulation center must be a finite TT Julian date.")
     now = ts.now()
+    start = float(center_tt) - window_hrs / 48 if center_tt is not None else float(now.tt)
+    end = start + window_hrs / 24
+    if start - 2 <= now.tt <= end + 2:
+        start, end = min(start, float(now.tt)), max(end, float(now.tt))
+    grid = start + np.arange(int(np.ceil((end - start) * 86400 / 30)) + 1) * 30 / 86400
+    times = ts.tt_jd(grid)
+    gast = np.unwrap(np.asarray(times.gast) * np.pi / 12)
+    records = []
+    for sat in (_sat_a, _sat_b):
+        state = sat.at(times)
+        fixed = state.frame_xyz(itrs).km
+        if not np.all(np.isfinite(fixed)):
+            raise ValueError(f"Propagation failed for {sat.name}; refresh its TLE.")
+        c, s = np.cos(gast), np.sin(gast)
+        inertial = np.array([c * fixed[0] - s * fixed[1],
+                             s * fixed[0] + c * fixed[1], fixed[2]])
+        sub = wgs84.subpoint(state)
+        records.append(dict(name=sat.name, pos=np.round(inertial.T, 3).tolist(),
+                            lat=np.round(sub.latitude.degrees, 6).tolist(),
+                            lon=np.round(np.unwrap(sub.longitude.radians) * 180 / np.pi, 6).tolist(),
+                            alt=np.round(sub.elevation.km, 3).tolist(),
+                            speed=np.round(np.linalg.norm(state.velocity.km_per_s, axis=0), 3).tolist()))
+    distances = np.linalg.norm(np.array(records[0]["pos"]) - np.array(records[1]["pos"]), axis=1)
+    idx = int(np.argmin(distances))
+    fine = np.arange(max(start, grid[idx] - 60 / 86400),
+                     min(float(grid[-1]), grid[idx] + 60 / 86400) + .1 / 86400, .5 / 86400)
+    ft = ts.tt_jd(fine)
+    fd = np.linalg.norm(_sat_a.at(ft).position.km - _sat_b.at(ft).position.km, axis=0)
+    best = int(np.argmin(fd))
+    tca = ts.tt_jd(float(fine[best]))
+    return dict(sats=records, times=[round(t.timestamp() * 1000) for t in times.utc_datetime()],
+                gast=np.round(gast, 9).tolist(), distances=np.round(distances, 3).tolist(),
+                tca_ms=round(tca.utc_datetime().timestamp() * 1000), tca_tt=float(tca.tt),
+                tca_distance=float(fd[best]), now_ms=round(now.utc_datetime().timestamp() * 1000),
+                queued=center_tt is not None)
 
-    sim_start_tt = float(center_tt) - (window_hrs / 2.0) / 24.0 if center_tt is not None else now.tt
-    step_min = 5
-    n_frames = int(math.ceil(window_hrs * 60 / step_min)) + 1
 
-    if n_frames < 2: return go.Figure(), 0, 0.0, np.array([0.0]), np.array([sim_start_tt]), sim_start_tt
+def live_sim_html(data, show_orbits=True, show_tca=True):
+    payload = json.dumps(dict(data, show_orbits=show_orbits, show_tca=show_tca), separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
+    return LIVE_SIM_HTML.replace("__SIM_DATA__", payload)
 
-    orbit_pts = 120
-    orb_off = np.linspace(0, 96, orbit_pts) / 1440.0
-    try:
-        orb_a = sat_a.at(ts.tt_jd(sim_start_tt + orb_off)).position.km
-        orb_b = sat_b.at(ts.tt_jd(sim_start_tt + orb_off)).position.km
-    except Exception:
-        orb_a = orb_b = np.full((3, orbit_pts), np.nan)
 
-    anim_off = np.arange(n_frames) * step_min / 1440.0
-    anim_jd = sim_start_tt + anim_off
-    try:
-        pos_a = sat_a.at(ts.tt_jd(anim_jd)).position.km
-        pos_b = sat_b.at(ts.tt_jd(anim_jd)).position.km
-    except Exception:
-        pos_a = pos_b = np.full((3, n_frames), np.nan)
-
-    dists = np.linalg.norm(pos_a - pos_b, axis=0)
-    if np.all(np.isnan(dists)):
-        tca_idx, tca_dist = 0, 0.0
-    else:
-        tca_idx = int(np.nanargmin(dists))
-        tca_dist = float(dists[tca_idx])
-
-    def dist_color(d):
-        if np.isnan(d): return "rgba(100,180,255,0.55)"
-        if d < 50: return "#ff2b4d"
-        if d < 200: return "#ffaa00"
-        return "rgba(100,180,255,0.55)"
-
-    fig = go.Figure()
-
-    r_atm = EARTH_RADIUS_KM * 1.035
-    u, v = np.mgrid[0 : 2 * np.pi : 60j, 0 : np.pi : 40j]
-    x_atm = r_atm * np.cos(u) * np.sin(v)
-    y_atm = r_atm * np.sin(u) * np.sin(v)
-    z_atm = r_atm * np.cos(v)
-    fig.add_trace(go.Surface(x=x_atm, y=y_atm, z=z_atm, surfacecolor=z_atm, colorscale=[[0, "rgba(0,212,255,0.0)"], [0.5, "rgba(0,212,255,0.06)"], [1, "rgba(0,212,255,0.18)"]], showscale=False, hoverinfo="skip", opacity=0.6, name="Atmosphere"))
-
-    earth = load_earth_texture(resolution=80, style="futuristic")
-    if earth:
-        x, y, z, sc, cs = earth
-        fig.add_trace(go.Surface(x=x, y=y, z=z, surfacecolor=sc, colorscale=cs, showscale=False, opacity=1.0, hoverinfo="skip", lightposition=dict(x=15000, y=0, z=15000), lighting=dict(ambient=0.4, diffuse=0.8, specular=0.3, roughness=0.7), name="Earth"))
-    else:
-        r_e = EARTH_RADIUS_KM
-        fig.add_trace(go.Surface(x=r_e * np.cos(u) * np.sin(v), y=r_e * np.sin(u) * np.sin(v), z=r_e * np.cos(v), colorscale=[[0, "#030a14"], [0.5, "#081b33"], [1, "#0a2240"]], showscale=False, opacity=1.0, hoverinfo="skip", name="Earth"))
-
-    r_earth = EARTH_RADIUS_KM
-    _pts = 80
-    _lat_pm = np.linspace(-np.pi / 2, np.pi / 2, _pts)
-    _lon_eq = np.linspace(-np.pi, np.pi, _pts)
-    fig.add_trace(go.Scatter3d(x=(r_earth * np.cos(_lon_eq)).tolist(), y=(r_earth * np.sin(_lon_eq)).tolist(), z=np.zeros(_pts).tolist(), mode="lines", line=dict(color="rgba(100,150,200,0.35)", width=1), showlegend=False, hoverinfo="skip"))
-    fig.add_trace(go.Scatter3d(x=(r_earth * np.cos(_lat_pm)).tolist(), y=np.zeros(_pts).tolist(), z=(r_earth * np.sin(_lat_pm)).tolist(), mode="lines", line=dict(color="rgba(100,150,200,0.25)", width=1), showlegend=False, hoverinfo="skip"))
-    fig.add_trace(go.Scatter3d(x=np.zeros(_pts).tolist(), y=(r_earth * np.cos(_lat_pm)).tolist(), z=(r_earth * np.sin(_lat_pm)).tolist(), mode="lines", line=dict(color="rgba(100,150,200,0.25)", width=1), showlegend=False, hoverinfo="skip"))
-
-    if show_orbits and not np.all(np.isnan(orb_a)):
-        fig.add_trace(go.Scatter3d(x=orb_a[0].tolist(), y=orb_a[1].tolist(), z=orb_a[2].tolist(), mode="lines+markers", line=dict(color="rgba(0,200,255,0.65)", width=1.0), marker=dict(size=2.5, color="#ffffff", opacity=0.7), name=sat_a.name + " track", showlegend=False, hoverinfo="skip"))
-    if show_orbits and not np.all(np.isnan(orb_b)):
-        fig.add_trace(go.Scatter3d(x=orb_b[0].tolist(), y=orb_b[1].tolist(), z=orb_b[2].tolist(), mode="lines+markers", line=dict(color="rgba(255,107,0,0.65)", width=1.0), marker=dict(size=2.5, color="#ffffff", opacity=0.7), name=sat_b.name + " track", showlegend=False, hoverinfo="skip"))
-
-    mid_tca = (pos_a[:, tca_idx] + pos_b[:, tca_idx]) / 2
-    tca_tt_val = anim_jd[tca_idx]
-
-    if show_tca and not np.any(np.isnan(mid_tca)):
-        ring_radius = max(140.0, min(900.0, max(tca_dist * 1.6, 180.0)))
-        ring_angle = np.linspace(0, 2 * np.pi, 96)
-        normal = mid_tca / np.linalg.norm(mid_tca) if np.linalg.norm(mid_tca) > 0 else np.array([0.0, 0.0, 1.0])
-        basis_a = np.cross(normal, np.array([0.0, 0.0, 1.0]))
-        if np.linalg.norm(basis_a) < 1e-6: basis_a = np.cross(normal, np.array([0.0, 1.0, 0.0]))
-        basis_a = basis_a / np.linalg.norm(basis_a)
-        basis_b = np.cross(normal, basis_a)
-        ring = mid_tca[:, None] + ring_radius * np.cos(ring_angle)[None, :] * basis_a[:, None] + ring_radius * np.sin(ring_angle)[None, :] * basis_b[:, None]
-        fig.add_trace(go.Scatter3d(x=ring[0].tolist(), y=ring[1].tolist(), z=ring[2].tolist(), mode="lines", line=dict(color="rgba(255,43,77,0.55)", width=3), hoverinfo="skip", showlegend=False, name="TCA risk zone"))
-
-    _CAM_DIST = 2.4
-    _CAM_DIST_Z_BOOST = 0.25
-    if not np.any(np.isnan(mid_tca)) and np.linalg.norm(mid_tca) > 100:
-        _unit = mid_tca / np.linalg.norm(mid_tca)
-        _eye = _unit * _CAM_DIST
-        _eye[2] += _CAM_DIST_Z_BOOST
-        _eye = _eye / np.linalg.norm(_eye) * _CAM_DIST
-        _up = np.array([0.0, 0.0, 1.0])
-        if abs(np.dot(_unit, np.array([0.0, 0.0, 1.0]))) > 0.92: _up = np.array([0.0, 1.0, 0.0])
-        tca_camera = dict(eye=dict(x=float(_eye[0]), y=float(_eye[1]), z=float(_eye[2])), center=dict(x=0, y=0, z=0), up=dict(x=float(_up[0]), y=float(_up[1]), z=float(_up[2])))
-    else:
-        tca_camera = dict(eye=dict(x=1.7, y=1.7, z=0.75), center=dict(x=0, y=0, z=0), up=dict(x=0, y=0, z=1))
-
-    if show_tca and not np.any(np.isnan(mid_tca)):
-        tca_time_obj = ts.tt_jd(tca_tt_val)
-        geo_a = wgs84.subpoint_of(sat_a.at(tca_time_obj))
-        geo_b = wgs84.subpoint_of(sat_b.at(tca_time_obj))
-        vel_a = np.linalg.norm(sat_a.at(tca_time_obj).velocity.km_per_s)
-        vel_b = np.linalg.norm(sat_b.at(tca_time_obj).velocity.km_per_s)
-        tca_hover_html = (
-            f"<b><span style='color:#ff2b4d'>⚡ TCA POINT: {tca_dist:.2f} km</span></b><br>"
-            f"Time: {tca_time_obj.utc_strftime('%Y-%m-%d %H:%M:%S UTC')}<br><br>"
-            f"<b>{sat_a.name}</b><br>Alt: {geo_a.elevation.km:.1f} km | Vel: {vel_a:.2f} km/s<br>Lat: {geo_a.latitude.degrees:.3f}° | Lon: {geo_a.longitude.degrees:.3f}°<br><br>"
-            f"<b>{sat_b.name}</b><br>Alt: {geo_b.elevation.km:.1f} km | Vel: {vel_b:.2f} km/s<br>Lat: {geo_b.latitude.degrees:.3f}° | Lon: {geo_b.longitude.degrees:.3f}°<extra></extra>"
-        )
-        fig.add_trace(go.Scatter3d(x=[float(mid_tca[0])], y=[float(mid_tca[1])], z=[float(mid_tca[2])], mode="markers", marker=dict(color="#ff2b4d", size=14, symbol="diamond", line=dict(color="#ffffff", width=2)), hovertemplate=tca_hover_html, name="TCA Point"))
-
-    n_static = len(fig.data)
-
-    def make_dynamic_traces(i):
-        pa, pb, d_val = pos_a[:, i], pos_b[:, i], dists[i]
-        dc = dist_color(d_val)
-        beam_width = 4 if not np.isnan(d_val) and d_val < 200 else 3
-        tr0 = go.Scatter3d(x=[float(pa[0])] if not np.isnan(pa[0]) else [None], y=[float(pa[1])] if not np.isnan(pa[1]) else [None], z=[float(pa[2])] if not np.isnan(pa[2]) else [None], mode="markers", marker=dict(color="#ffffff", size=10, symbol="diamond", line=dict(color="#00c8ff", width=3), opacity=1.0), name=sat_a.name, showlegend=False, hoverinfo="skip")
-        tr1 = go.Scatter3d(x=[float(pb[0])] if not np.isnan(pb[0]) else [None], y=[float(pb[1])] if not np.isnan(pb[1]) else [None], z=[float(pb[2])] if not np.isnan(pb[2]) else [None], mode="markers", marker=dict(color="#ffffff", size=10, symbol="circle", line=dict(color="#ff6b00", width=3), opacity=1.0), name=sat_b.name, showlegend=False, hoverinfo="skip")
-        tr2 = go.Scatter3d(x=[float(pa[0]), float(pb[0])] if not np.isnan(pa[0]) and not np.isnan(pb[0]) else [None, None], y=[float(pa[1]), float(pb[1])] if not np.isnan(pa[1]) and not np.isnan(pb[1]) else [None, None], z=[float(pa[2]), float(pb[2])] if not np.isnan(pa[2]) and not np.isnan(pb[2]) else [None, None], mode="lines", line=dict(color=dc, width=beam_width, dash="solid"), name="Distance", showlegend=False, hoverinfo="skip")
-        return [tr0, tr1, tr2]
-
-    for tr in make_dynamic_traces(0): fig.add_trace(tr)
-
-    n_dynamic = len(fig.data) - n_static
-    if n_dynamic == 0: return fig, tca_idx, tca_dist, dists, anim_jd, tca_tt_val
-
-    dyn_indices = list(range(n_static, n_static + n_dynamic))
-    frames = []
-    slider_steps = []
-
-    for i in range(n_frames):
-        t_utc = ts.tt_jd(anim_jd[i]).utc_strftime("%H:%M UTC")
-        t_min = (i - tca_idx) * step_min
-        time_lbl = f"T+{t_min}" if t_min >= 0 else f"T{t_min}"
-        warn_tag = "<span style='color:#ff2b4d;'> ⚠ TCA APPROACHING</span>" if i == tca_idx else ""
-        title_txt = f"<b>{sat_a.name} × {sat_b.name}</b> <br><sup style='color:#b8cfe0;'>⏱ {time_lbl} min &nbsp;|&nbsp; {t_utc} &nbsp;|&nbsp; Distance: {dists[i]:.1f} km{warn_tag}</sup>"
-        frames.append(go.Frame(data=make_dynamic_traces(i), traces=dyn_indices, name=str(i), layout=go.Layout(title_text=title_txt)))
-        lbl = t_utc if i % max(1, n_frames // 20) == 0 else ""
-        # 0 Transition optimization: Prevents WebGL lag!
-        slider_steps.append(dict(args=[[str(i)], dict(frame=dict(duration=0, redraw=True), transition=dict(duration=0), mode="immediate")], label=lbl, method="animate"))
-
-    fig.frames = frames
-    base_t_utc = ts.tt_jd(anim_jd[0]).utc_strftime("%H:%M UTC")
-    base_t_min = (0 - tca_idx) * step_min
-    base_title = f"<b>{sat_a.name} × {sat_b.name}</b> <br><sup style='color:#b8cfe0;'>⏱ {'T+' if base_t_min >= 0 else 'T'}{base_t_min} min &nbsp;|&nbsp; {base_t_utc} &nbsp;|&nbsp; Distance: {dists[0]:.1f} km</sup>"
-
-    fig.update_layout(
-        **DARK, height=680, margin=dict(l=0, r=0, t=80, b=10),
-        title=dict(text=base_title, font=dict(family="Barlow Condensed", color="#00c8ff", size=16), x=0.01, y=0.97),
-        scene=dict(bgcolor="#000408", xaxis=dict(visible=False), yaxis=dict(visible=False), zaxis=dict(visible=False), aspectmode="cube", camera=tca_camera),
-        legend=dict(font=dict(size=9, family="Space Mono"), bgcolor="rgba(0,4,8,.85)", bordercolor="#1a2740", borderwidth=1, x=0.01, y=0.90, itemsizing="constant"),
-        updatemenus=[dict(type="buttons", showactive=True, bgcolor="#0c1018", bordercolor="#1a2740", font=dict(family="Space Mono", size=9, color="#b8cfe0"), y=1.02, x=0.5, xanchor="center", pad=dict(r=4), direction="left",
-                buttons=[
-                    dict(label="▶ 1x", method="animate", args=[[str(k) for k in range(n_frames)], dict(frame=dict(duration=frame_duration, redraw=True), transition=dict(duration=0), fromcurrent=True, mode="immediate")]),
-                    dict(label="⏩ 2x", method="animate", args=[[str(k) for k in range(0, n_frames, 2)], dict(frame=dict(duration=frame_duration//2, redraw=True), transition=dict(duration=0), fromcurrent=True, mode="immediate")]),
-                    dict(label="⏸ STOP", method="animate", args=[[None], dict(frame=dict(duration=0, redraw=True), transition=dict(duration=0), mode="immediate")]),
-                    dict(label="🎯 GO TO TCA", method="animate", args=[[str(tca_idx)], dict(frame=dict(duration=0, redraw=True), transition=dict(duration=0), mode="immediate")])])],
-        sliders=[dict(steps=slider_steps, active=0, currentvalue=dict(prefix="⏱  ", font=dict(family="Space Mono", size=10, color="#4a6880")), pad=dict(t=64, b=0), len=0.92, x=0.04, bgcolor="#0c1018", bordercolor="#1a2740", tickcolor="#1a2740", font=dict(color="#4a6880", size=8))]
-    )
-    return fig, tca_idx, tca_dist, dists, anim_jd, tca_tt_val
+LIVE_SIM_HTML = r"""
+<!doctype html><html><head><meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Barlow+Condensed:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#05070a;color:#d6e8f6;font:11px 'Space Mono',monospace}
+#app{position:relative;height:810px;border:1px solid #1a2740;border-radius:12px;overflow:hidden;background:radial-gradient(ellipse at 50% 40%,#101d32,#05070a 70%)}
+#scene{position:absolute;inset:0 0 171px}canvas{display:block}header{position:absolute;top:22px;left:24px;pointer-events:none}
+h1{font:600 26px 'Barlow Condensed',sans-serif;letter-spacing:4px;margin:4px 0;color:#edf8ff}
+.kicker{color:#00c8ff;font-size:9px;letter-spacing:3px}.muted{color:#7891aa}#status{font-size:9px;margin-top:8px;color:#7d9bb8}
+#hud{position:absolute;top:25px;right:24px;text-align:right;line-height:1.9}#utc{font-size:14px}#distance{font:600 32px 'Barlow Condensed';color:#00c8ff}
+#cards{position:absolute;left:24px;top:110px;display:grid;gap:12px}.card{background:#07111dd9;border:1px solid #1a2740;border-left:2px solid var(--c);border-radius:5px;padding:12px;min-width:205px;line-height:1.9}.card b{color:var(--c)}.telemetry{color:#9bb3c9;font-size:10px}
+#views{position:absolute;left:24px;bottom:190px;display:flex;gap:5px}
+button{font:10px 'Space Mono';color:#9db4cb;background:#0a1422;border:1px solid #263950;border-radius:4px;padding:8px 10px;cursor:pointer;transition:.2s}
+button svg{width:14px;height:14px;vertical-align:middle;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}button{display:inline-flex;align-items:center;justify-content:center;gap:6px}
+button:hover,button.active{color:#00c8ff;border-color:#00c8ff;background:#0c2535}button:disabled{opacity:.3;cursor:not-allowed}
+#mapbox{position:absolute;right:24px;bottom:194px;width:240px;border:1px solid #263950;background:#07101bd9;border-radius:5px;overflow:hidden}#map{width:240px;height:120px}.caption{font-size:8px;letter-spacing:2px;color:#7891aa;padding:7px 10px}
+.label{position:absolute;pointer-events:none;color:var(--c);font-size:10px;text-shadow:0 1px 6px black;white-space:nowrap;left:0;top:0}
+#bottom{position:absolute;bottom:0;width:100%;height:172px;background:#07101bf5;border-top:1px solid #1a2740;padding:12px 22px}
+#transport{display:flex;gap:6px;align-items:center;flex-wrap:wrap}#speed{display:flex;gap:4px;margin-left:auto}#scrub{width:100%;accent-color:#00c8ff;height:15px;margin:10px 0 0;cursor:pointer}
+#chart{width:100%;height:50px;cursor:crosshair}.ends{display:flex;justify-content:space-between;font-size:8px;color:#6b859d}
+#error{position:absolute;top:44%;left:25%;width:50%;color:#ffb35c;text-align:center}
+@media(max-width:750px){#cards{top:105px;left:12px}.card{min-width:150px;padding:7px;font-size:9px}#mapbox{width:180px;right:12px}#map{width:180px;height:90px}#speed{margin-left:0}button{padding:6px}header{left:12px}h1{font-size:20px}#hud{right:12px}#utc{font-size:10px}#bottom{padding:8px;height:180px}}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head><body><div id="app">
+<div id="scene"></div><header><div class="kicker">STARWEB / ORBITAL OPERATIONS</div><h1>LIVE CONJUNCTION</h1><div id="status">INITIALIZING WEBGL / 30 s ephemeris / continuous interpolation</div></header>
+<div id="hud"><div id="utc"></div><div id="relative" class="muted"></div><div id="distance"></div><div class="kicker">SEPARATION / KM</div></div>
+<div id="cards"></div><div id="views"><button data-view="earth" class="active"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>Earth</button><button data-view="a">Follow A</button><button data-view="b">Follow B</button><button data-view="tca">TCA view</button></div>
+<div id="mapbox"><div class="caption">GROUND TRACK / EARTH FIXED</div><canvas id="map" width="480" height="240"></canvas></div>
+<div id="bottom"><div id="transport">
+<button id="start" title="Start" aria-label="Jump to start"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v14M19 5l-11 7 11 7z"/></svg></button>
+<button id="reverse"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 4L5 12l13 8z"/></svg>Reverse</button>
+<button id="pause" title="Pause" aria-label="Pause"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14M16 5v14" stroke-width="4"/></svg></button>
+<button id="forward"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4l13 8-13 8z"/></svg>Forward</button>
+<button id="end" title="End" aria-label="Jump to end"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 5v14M5 5l11 7-11 7z"/></svg></button>
+<button id="tca"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 1v4m0 14v4M1 12h4m14 0h4"/></svg>TCA</button>
+<button id="now"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/><path d="M7 6a8 8 0 000 12m10-12a8 8 0 010 12M4 3a12 12 0 000 18M20 3a12 12 0 010 18"/></svg>NOW / LIVE</button><div id="speed"></div></div>
+<input id="scrub" type="range" min="0" max="100000" step="1"><div class="ends"><span id="begin"></span><span>SEPARATION PROFILE / CLICK TO SEEK</span><span id="finish"></span></div><canvas id="chart"></canvas></div>
+<div id="error"></div></div>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {Line2} from 'three/addons/lines/Line2.js';
+import {LineMaterial} from 'three/addons/lines/LineMaterial.js';
+import {LineGeometry} from 'three/addons/lines/LineGeometry.js';
+const D=__SIM_DATA__, $=id=>document.getElementById(id), R=6371, tau=2*Math.PI;
+const first=D.times[0], last=D.times.at(-1), clamp=(x,a,b)=>Math.max(a,Math.min(b,x)), lerp=(a,b,f)=>a+(b-a)*f;
+let time=D.queued?clamp(D.tca_ms-600000,first,last):clamp(Date.now(),first,last), speed=D.queued?10:1, direction=1, playing=true, view='earth', jump=null;
+const colors=['#00c8ff','#ff6b00'];
+const scene=new THREE.Scene(), camera=new THREE.PerspectiveCamera(42,1,1,1500000);
+camera.position.set(17000,10000,20000);
+const renderer=new THREE.WebGLRenderer({antialias:true,alpha:true,powerPreference:'high-performance'});
+const gl=renderer.getContext(), debug=gl.getExtension('WEBGL_debug_renderer_info');
+const softwareRenderer=debug?/swiftshader|llvmpipe|software/i.test(gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)):false;
+const maxRenderScale=Math.max(1,Math.min(devicePixelRatio,2));
+let renderScale=maxRenderScale, lowFpsWindows=0;
+renderer.setPixelRatio(renderScale);renderer.outputColorSpace=THREE.SRGBColorSpace;
+$('scene').appendChild(renderer.domElement);
+const controls=new OrbitControls(camera,renderer.domElement);controls.enableDamping=true;controls.dampingFactor=.07;controls.minDistance=500;controls.maxDistance=90000;
+const V=(p)=>new THREE.Vector3(p[0],p[2],-p[1]);
+const fixed=(lat,lon,r=R)=>{let a=lat*Math.PI/180,b=lon*Math.PI/180;return new THREE.Vector3(r*Math.cos(a)*Math.cos(b),r*Math.sin(a),-r*Math.cos(a)*Math.sin(b));};
+const loader=new THREE.TextureLoader();loader.setCrossOrigin('anonymous');
+let dayImage=null, waterReady=false, textureFailures=[];
+function texture(url,fallbacks,onload,color=true){
+ const configure=t=>{t.colorSpace=color?THREE.SRGBColorSpace:THREE.NoColorSpace;t.anisotropy=renderer.capabilities.getMaxAnisotropy();t.generateMipmaps=true;t.minFilter=THREE.LinearMipmapLinearFilter;t.magFilter=THREE.LinearFilter;t.wrapS=THREE.RepeatWrapping;t.needsUpdate=true;return t;};
+ const attempt=(src,rest)=>loader.load(src,t=>onload(configure(t)),undefined,()=>{if(rest.length)attempt(rest[0],rest.slice(1));else{textureFailures.push(src.split('/').at(-1));$('status').textContent='TEXTURE UNAVAILABLE / '+textureFailures.join(', ');}});
+ return configure(attempt(url,fallbacks));
+}
+const base='https://cdn.jsdelivr.net/npm/three-globe/example/img/';
+const day=texture('https://cdn.jsdelivr.net/gh/turban/webgl-earth@master/images/2_no_clouds_4k.jpg',[base+'earth-blue-marble.jpg','https://threejs.org/examples/textures/planets/earth_atmos_2048.jpg'],t=>{dayImage=t.image;earth.material.uniforms.day.value=t;});
+const night=texture(base+'earth-night.jpg',['https://threejs.org/examples/textures/planets/earth_lights_2048.png'],t=>earth.material.uniforms.night.value=t);
+const water=texture(base+'earth-water.png',[],t=>{waterReady=true;earth.material.uniforms.water.value=t;},false);
+const sun=new THREE.Vector3(1,0,0);
+const earth=new THREE.Mesh(new THREE.SphereGeometry(R,128,64),new THREE.ShaderMaterial({
+uniforms:{day:{value:day},night:{value:night},water:{value:water},sun:{value:sun},hasWater:{value:0}},
+vertexShader:'varying vec2 vUv; varying vec3 vN; varying vec3 vP; void main(){vUv=uv;vN=normalize(mat3(modelMatrix)*normal);vP=(modelMatrix*vec4(position,1.)).xyz;gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);}',
+fragmentShader:`uniform sampler2D day,night,water; uniform vec3 sun; uniform float hasWater; varying vec2 vUv; varying vec3 vN; varying vec3 vP;
+void main(){vec3 n=normalize(vN),v=normalize(cameraPosition-vP);float d=dot(n,sun);float light=smoothstep(-.18,.20,d);
+vec3 terrain=texture2D(day,vUv).rgb;vec3 daylight=terrain*(.40+.80*max(d,0.));vec3 nightlight=terrain*.035+texture2D(night,vUv).rgb*1.65;
+vec3 h=normalize(sun+v);float spec=pow(max(dot(n,h),0.),60.)*texture2D(water,vUv).r*hasWater;
+vec3 rim=vec3(.04,.24,.55)*pow(1.-max(dot(n,v),0.),4.)*smoothstep(-.35,.5,d);
+gl_FragColor=vec4(mix(nightlight,daylight,light)+vec3(.22,.32,.4)*spec*light+rim,1.);
+#include <colorspace_fragment>
+}` }));
+scene.add(earth);
+const atmosphere=new THREE.Mesh(new THREE.SphereGeometry(R*1.022,96,48),new THREE.ShaderMaterial({
+transparent:true,side:THREE.BackSide,blending:THREE.AdditiveBlending,depthWrite:false,
+vertexShader:'varying vec3 n; varying vec3 v; void main(){vec4 p=modelViewMatrix*vec4(position,1.); n=normalize(normalMatrix*normal);v=normalize(-p.xyz);gl_Position=projectionMatrix*p;}',
+fragmentShader:`varying vec3 n; varying vec3 v; void main(){float f=pow(max(0.,1.-abs(dot(n,v))),4.5);gl_FragColor=vec4(.10,.48,1.,f*.48);
+#include <colorspace_fragment>
+}` }));
+scene.add(atmosphere);
+let seed=17;const random=()=>{seed=(seed*16807)%2147483647;return (seed-1)/2147483646;};
+const stars=[];for(let i=0;i<2400;i++){const y=random()*2-1,a=random()*tau,r=180000;stars.push(r*Math.sqrt(1-y*y)*Math.cos(a),r*y,r*Math.sqrt(1-y*y)*Math.sin(a));}
+const sg=new THREE.BufferGeometry();sg.setAttribute('position',new THREE.Float32BufferAttribute(stars,3));scene.add(new THREE.Points(sg,new THREE.PointsMaterial({color:0xa4bddb,size:120,sizeAttenuation:true,transparent:true,opacity:.7})));
+const glowCanvas=document.createElement('canvas');glowCanvas.width=glowCanvas.height=64;
+const gx=glowCanvas.getContext('2d'),gr=gx.createRadialGradient(32,32,0,32,32,32);gr.addColorStop(0,'white');gr.addColorStop(.15,'white');gr.addColorStop(.4,'rgba(255,255,255,.3)');gr.addColorStop(1,'transparent');gx.fillStyle=gr;gx.fillRect(0,0,64,64);
+const glow=new THREE.CanvasTexture(glowCanvas);
+function sprite(color,size){let m=new THREE.Sprite(new THREE.SpriteMaterial({map:glow,color,transparent:true,depthWrite:false,blending:THREE.AdditiveBlending}));m.scale.setScalar(size);scene.add(m);return m;}
+function line(color,opacity=1,count=2){let geo=new THREE.BufferGeometry();geo.setAttribute('position',new THREE.Float32BufferAttribute(new Float32Array(count*3),3));const obj=new THREE.Line(geo,new THREE.LineBasicMaterial({color,transparent:true,opacity}));scene.add(obj);return obj;}
+function setLine(obj,points){if(obj.isLine2){obj.geometry.setPositions(points.flatMap(p=>[p.x,p.y,p.z]));}else{let a=obj.geometry.attributes.position;points.forEach((p,i)=>a.setXYZ(i,p.x,p.y,p.z));a.needsUpdate=true;}obj.geometry.computeBoundingSphere();}
+function orbitLine(color,opacity,width){const material=new LineMaterial({color,linewidth:width,worldUnits:false,transparent:true,opacity,depthWrite:false,alphaToCoverage:false});const obj=new Line2(new LineGeometry(),material);obj.frustumCulled=false;scene.add(obj);return obj;}
+const satellites=D.sats.map((s,i)=>{
+ const card=document.createElement('div');card.className='card';card.style.setProperty('--c',colors[i]);const name=document.createElement('b');name.textContent=(i?'B / ':'A / ')+s.name;card.append(name);const values=document.createElement('div');values.className='telemetry';card.append(values);$('cards').append(card);
+ const label=document.createElement('div');label.className='label';label.style.setProperty('--c',colors[i]);label.textContent=s.name;$('app').append(label);
+ const orbit=orbitLine(colors[i],.045,1.5);setLine(orbit,s.pos.map(V));orbit.visible=D.show_orbits;
+ const trail=orbitLine('white',.95,2);trail.material.vertexColors=true;setLine(trail,Array.from({length:81},()=>new THREE.Vector3()));
+ const fade=[];for(let k=0;k<81;k++){const c=new THREE.Color(colors[i]).multiplyScalar(.01+.99*Math.pow(k/80,1.8));fade.push(c.r,c.g,c.b);}trail.geometry.setColors(fade);trail.visible=D.show_orbits;
+ return {data:s,body:sprite(colors[i],250),dot:sprite(colors[i],125),nadir:line(colors[i],.35),orbit,trail,label,values,p:new THREE.Vector3(),sub:new THREE.Vector3()};
+});
+const connector=line('#00c8ff',.7), tcaMark=sprite('#ff2b4d',300);
+const ring=new THREE.Mesh(new THREE.TorusGeometry(300,8,8,80),new THREE.MeshBasicMaterial({color:'#ff2b4d',transparent:true,opacity:.65}));scene.add(ring);
+function index(t){let i=clamp(Math.floor((t-first)/30000),0,D.times.length-2);return [i,clamp((t-D.times[i])/(D.times[i+1]-D.times[i]),0,1)];}
+function position(s,t){const [i,f]=index(t), ps=s.pos, a=ps[Math.max(0,i-1)],b=ps[i],c=ps[i+1],d=ps[Math.min(ps.length-1,i+2)];return V([0,1,2].map(k=>.5*((2*b[k])+(-a[k]+c[k])*f+(2*a[k]-5*b[k]+4*c[k]-d[k])*f*f+(-a[k]+3*b[k]-3*c[k]+d[k])*f*f*f)));}
+function at(arr,i,f){return lerp(arr[i],arr[i+1],f);}
+const tcaPoint=position(D.sats[0],D.tca_ms).add(position(D.sats[1],D.tca_ms)).multiplyScalar(.5);
+tcaMark.position.copy(tcaPoint);ring.position.copy(tcaPoint);ring.lookAt(new THREE.Vector3());tcaMark.visible=ring.visible=D.show_tca;
+function solar(ms){const n=ms/86400000+2440587.5-2451545,rad=Math.PI/180,L=(280.46+.9856474*n)*rad,g=(357.528+.9856003*n)*rad,lambda=L+(1.915*Math.sin(g)+.020*Math.sin(2*g))*rad,eps=(23.439-.0000004*n)*rad;return new THREE.Vector3(Math.cos(lambda),Math.sin(eps)*Math.sin(lambda),-Math.cos(eps)*Math.sin(lambda)).normalize();}
+function setSpeed(n){speed=n;document.querySelectorAll('[data-speed]').forEach(b=>b.classList.toggle('active',+b.dataset.speed===n));}
+[1,5,10,60,300,1000].forEach(n=>{let b=document.createElement('button');b.textContent=n+'x';b.dataset.speed=n;b.onclick=()=>setSpeed(n);$('speed').append(b);});setSpeed(speed);
+function seek(t){jump=null;time=clamp(t,first,last);playing=false;}
+function setView(v){view=v;document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===v));}
+function frameEarth(){const points=D.sats.map(s=>position(s,time)),normals=points.map(p=>p.clone().normalize());let axis=normals[0].clone().add(normals[1]);if(axis.length()<.1)axis.crossVectors(normals[0],new THREE.Vector3(0,1,0));axis.normalize();
+const half=Math.min(camera.fov*Math.PI/360,Math.atan(Math.tan(camera.fov*Math.PI/360)*camera.aspect));
+const radius=Math.max(R,...points.map(p=>p.length())),distance=Math.max(radius/Math.sin(half)*1.10,R/Math.max(.08,Math.min(...normals.map(n=>n.dot(axis))))*1.08);
+controls.target.set(0,0,0);camera.position.copy(axis.multiplyScalar(Math.min(distance,controls.maxDistance)));controls.update();}
+document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>{setView(b.dataset.view);if(view==='earth')frameEarth();});
+$('start').onclick=()=>seek(first);$('end').onclick=()=>seek(last);
+$('forward').onclick=()=>{jump=null;direction=1;playing=true;};$('reverse').onclick=()=>{jump=null;direction=-1;playing=true;};$('pause').onclick=()=>{jump=null;playing=false;};
+$('now').onclick=()=>{time=clamp(Date.now(),first,last);jump=null;setSpeed(1);direction=1;playing=true;};
+$('tca').onclick=()=>{jump={from:time,start:performance.now(),camera:camera.position.clone(),target:controls.target.clone()};playing=false;setView('tca');};
+$('scrub').oninput=e=>seek(lerp(first,last,+e.target.value/100000));
+window.addEventListener('keydown',e=>{if(e.code==='Space'){e.preventDefault();playing=!playing;jump=null;}else if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();seek(time+(e.key==='ArrowRight'?1:-1)*30000);}else if(e.key.toLowerCase()==='t')$('tca').click();});
+const iso=t=>new Date(t).toISOString().replace('T',' ').slice(0,19)+' UTC';
+$('begin').textContent=iso(first);$('finish').textContent=iso(last);
+const map=$('map'),mc=map.getContext('2d'),chart=$('chart'),cc=chart.getContext('2d');
+chart.onclick=e=>{const b=chart.getBoundingClientRect();seek(lerp(first,last,(e.clientX-b.left)/b.width));};
+function drawMap(gast,sundir){
+ const w=map.width,h=map.height;mc.fillStyle='#0b2032';mc.fillRect(0,0,w,h);if(dayImage)mc.drawImage(dayImage,0,0,w,h);
+ const ss=sundir.clone().applyAxisAngle(new THREE.Vector3(0,1,0),-gast);
+ for(let y=0;y<h;y+=6)for(let x=0;x<w;x+=6){const n=fixed(90-y/h*180,x/w*360-180,1),d=n.dot(ss);mc.fillStyle='rgba(0,3,15,'+(.68*(1-clamp((d+.15)/.3,0,1)))+')';mc.fillRect(x,y,6,6);}
+ satellites.forEach((s,k)=>{mc.strokeStyle=colors[k];mc.globalAlpha=.5;mc.beginPath();let prev=null;
+ for(let j=0;j<D.times.length;j++){let x=((s.data.lon[j]+180)%360+360)%360/360*w,y=(90-s.data.lat[j])/180*h;if(prev===null||Math.abs(x-prev)>w/2)mc.moveTo(x,y);else mc.lineTo(x,y);prev=x;}mc.stroke();mc.globalAlpha=1;
+ const [i,f]=index(time),lon=at(s.data.lon,i,f),lat=at(s.data.lat,i,f),x=((lon+180)%360+360)%360/360*w,y=(90-lat)/180*h;mc.fillStyle=colors[k];mc.beginPath();mc.arc(x,y,5,0,tau);mc.fill();});
+}
+function drawChart(){const w=chart.width,h=chart.height,max=Math.max(...D.distances,1);cc.clearRect(0,0,w,h);cc.strokeStyle='#162b40';cc.beginPath();cc.moveTo(0,h-1);cc.lineTo(w,h-1);cc.stroke();cc.strokeStyle='#00a5d1';cc.beginPath();D.distances.forEach((d,i)=>{const x=(D.times[i]-first)/(last-first)*w,y=h-5-d/max*(h-10);i?cc.lineTo(x,y):cc.moveTo(x,y);});cc.stroke();
+ const marker=(t,c)=>{cc.strokeStyle=c;let x=(t-first)/(last-first)*w;cc.beginPath();cc.moveTo(x,0);cc.lineTo(x,h);cc.stroke();};marker(D.tca_ms,'#ff2b4d');marker(time,'#e2f7ff');}
+function resize(){const box=$('scene').getBoundingClientRect();renderer.setSize(box.width,box.height);camera.aspect=box.width/box.height;camera.updateProjectionMatrix();satellites.forEach(s=>[s.orbit,s.trail].forEach(l=>l.material.resolution.set(box.width,box.height)));chart.width=$('chart').clientWidth*devicePixelRatio;chart.height=50*devicePixelRatio;}
+new ResizeObserver(resize).observe($('scene'));resize();frameEarth();
+let previous=performance.now(),lastHud=0,lastTrail=0,frames=0,fpsStart=previous,fps=0;
+function animate(clock){
+ requestAnimationFrame(animate);const dt=Math.min((clock-previous)/1000,.15);previous=clock;
+ if(jump){let f=clamp((clock-jump.start)/1500,0,1);f=f*f*(3-2*f);time=lerp(jump.from,D.tca_ms,f);const dest=tcaPoint.clone().add(tcaPoint.clone().normalize().multiplyScalar(5000));camera.position.lerpVectors(jump.camera,dest,f);controls.target.lerpVectors(jump.target,tcaPoint,f);if(f>=1)jump=null;}
+ else if(playing){time=clamp(time+dt*1000*speed*direction,first,last);if(time===first||time===last)playing=false;}
+ const [i,f]=index(time),gast=at(D.gast,i,f);earth.rotation.y=gast;sun.copy(solar(time));earth.material.uniforms.hasWater.value=waterReady?1:0;
+ satellites.forEach(s=>{s.p.copy(position(s.data,time));s.body.position.copy(s.p);s.sub.copy(fixed(at(s.data.lat,i,f),at(s.data.lon,i,f),R+8)).applyAxisAngle(new THREE.Vector3(0,1,0),gast);s.dot.position.copy(s.sub);setLine(s.nadir,[s.p,s.sub]);});
+ const dist=satellites[0].p.distanceTo(satellites[1].p);connector.material.color.set(dist<50?'#ff2b4d':dist<200?'#ffaa00':'#00c8ff');setLine(connector,satellites.map(s=>s.p));
+ if(!jump&&view!=='earth'){const target=view==='a'?satellites[0].p:view==='b'?satellites[1].p:tcaPoint;const delta=target.clone().sub(controls.target).multiplyScalar(1-Math.exp(-dt*4));controls.target.add(delta);camera.position.add(delta);}
+ controls.update();
+ satellites.forEach(s=>{const q=s.p.clone().project(camera),b=$('scene').getBoundingClientRect(),cam=camera.position,nearest=cam.clone().negate().dot(s.p.clone().sub(cam).normalize()),ray=s.p.clone().sub(cam).normalize(),miss=cam.clone().addScaledVector(ray,Math.max(0,nearest)).length(),occluded=nearest>0&&nearest<cam.distanceTo(s.p)&&miss<R;
+ s.label.style.display=occluded||q.z>1?'none':'block';s.label.style.transform='translate('+(b.width*(q.x+1)/2+10)+'px,'+(b.height*(1-q.y)/2-12)+'px)';});
+ if(clock-lastTrail>100){satellites.forEach(s=>setLine(s.trail,Array.from({length:81},(_,j)=>position(s.data,clamp(time-(80-j)*15000,first,last)))));lastTrail=clock;}
+ if(clock-lastHud>100){$('utc').textContent=iso(time);let delta=Math.abs(time-D.tca_ms)/1000;const hh=String(Math.floor(delta/3600)).padStart(2,'0'),mm=String(Math.floor(delta/60)%60).padStart(2,'0'),ss=String(Math.floor(delta)%60).padStart(2,'0');$('relative').textContent='T'+(time<D.tca_ms?'-':'+')+hh+':'+mm+':'+ss+' / CLOSEST APPROACH';$('distance').textContent=dist.toFixed(2);
+ satellites.forEach(s=>{const d=s.data,lon=((at(d.lon,i,f)+180)%360+360)%360-180;s.values.innerHTML=at(d.lat,i,f).toFixed(2)+' deg LAT / '+lon.toFixed(2)+' deg LON<br>'+at(d.alt,i,f).toFixed(1)+' km ALT / '+at(d.speed,i,f).toFixed(2)+' km/s';});
+ $('scrub').value=(time-first)/(last-first)*100000;$('now').disabled=Date.now()<first||Date.now()>last;
+ ['forward','reverse','pause'].forEach(id=>$(id).classList.toggle('active',id==='pause'?!playing:playing&&(id==='forward'?direction===1:direction===-1)));
+ if(!textureFailures.length)$('status').textContent=(playing?(direction===1?'FORWARD':'REVERSE'):'PAUSED')+' / '+speed+'x / '+fps+' FPS / ITRS / GAST ALIGNED';
+ drawMap(gast,sun);drawChart();lastHud=clock;}
+frames++;if(clock-fpsStart>2000){fps=Math.round(frames*1000/(clock-fpsStart));frames=0;fpsStart=clock;
+if(document.visibilityState==='visible'){lowFpsWindows=fps<18?lowFpsWindows+1:0;
+const floor=softwareRenderer&&lowFpsWindows>=3?.75:1;
+if((fps<35&&renderScale>1)||(lowFpsWindows>=3&&renderScale>floor)){renderScale=Math.max(floor,renderScale*.8);renderer.setPixelRatio(renderScale);resize();}
+else if(fps>57&&renderScale<maxRenderScale){renderScale=Math.min(maxRenderScale,renderScale+.1);renderer.setPixelRatio(renderScale);resize();}}}
+ renderer.render(scene,camera);
+}
+requestAnimationFrame(animate);
+window.addEventListener('error',e=>$('error').textContent='Renderer error: '+e.message);
+</script></body></html>
+"""
 
 # ================================================================================
 #  INTERFACE & TABS
@@ -1072,12 +1145,18 @@ with tab3:
 
 with tab4:
     st.markdown("## 🚀 Conjunction Encounter Simulator")
-    st.markdown("""<div class="info-panel"><b>🔬 Real‑time Encounter Animation</b><br>Animation steps are strictly set to <b>5 minutes</b>. The window is automatically centered around the Time of Closest Approach (TCA).</div>""", unsafe_allow_html=True)
+    st.markdown('Continuous Earth-fixed encounter playback · drag to orbit · scroll to zoom · Space to pause · T for TCA')
     sat_names_ext = [st.session_state["my_sat"].name] + [s.name for s in sats] if "my_sat" in st.session_state else [s.name for s in sats]
     all_sats_ext = [st.session_state["my_sat"]] + sats if "my_sat" in st.session_state else sats
 
     def_idx_a, def_idx_b = 0, min(1, len(sat_names_ext) - 1) if len(sat_names_ext) > 1 else 0
     queued_sat_a, queued_sat_b, center_tt = st.session_state.get("sim_sat_a"), st.session_state.get("sim_sat_b"), st.session_state.get("sim_center_tt")
+
+    if st.session_state.get("run_sim"):
+        if queued_sat_a and queued_sat_a.name in sat_names_ext:
+            st.session_state["live_sel_a"] = queued_sat_a.name
+        if queued_sat_b and queued_sat_b.name in sat_names_ext:
+            st.session_state["live_sel_b"] = queued_sat_b.name
 
     if queued_sat_a and queued_sat_a.name in sat_names_ext: def_idx_a = sat_names_ext.index(queued_sat_a.name)
     elif "live_sel_a" in st.session_state and st.session_state.live_sel_a in sat_names_ext: def_idx_a = sat_names_ext.index(st.session_state.live_sel_a)
@@ -1094,7 +1173,6 @@ with tab4:
     with st.expander("⚙️ Display Options"):
         show_orbits = st.checkbox("Orbit Trails", value=True)
         show_tca = st.checkbox("TCA Risk Zone", value=True)
-        anim_speed = st.slider("Playback Speed", 0.5, 3.0, 1.0, 0.1)
 
     auto_run = st.session_state.pop("run_sim", False)
 
@@ -1106,30 +1184,35 @@ with tab4:
             sat_b = next(s for s in all_sats_ext if s.name == sat_b_name)
             if queued_sat_a and queued_sat_b and (sat_a.name != queued_sat_a.name or sat_b.name != queued_sat_b.name): center_tt = None
 
-            with st.spinner("🧮 Computing 3D encounter geometry..."):
-                frame_dur = int(60 / anim_speed)
-                fig, tca_idx, tca_dist, dists, jd_arr, tca_tt_val = fig_animated_conjunction(sat_a, sat_b, sim_hours, show_orbits, show_tca, center_tt, frame_dur)
+            try:
+                with st.spinner("🧮 Propagating Earth-fixed encounter geometry..."):
+                    cache_key = tuple((s.name, s.model.satnum, s.model.jdsatepoch) for s in (sat_a, sat_b))
+                    data = compute_live_sim_data(sat_a, sat_b, cache_key, sim_hours, center_tt)
+                    st.session_state["live_sim_data"] = data
+            except Exception as exc:
+                st.error(f"Could not generate simulation: {exc}")
 
-            tca_utc = ts.tt_jd(tca_tt_val).utc_strftime("%Y-%m-%d %H:%M:%S UTC")
-            sev, col = risk_level(collision_probability_isotropic(tca_dist, sigma_km, hbr_km))
-            tca_tplus = int(round((tca_tt_val - jd_arr[0]) * 1440))
+    if "live_sim_data" in st.session_state:
+        data = st.session_state["live_sim_data"]
+        tca_dist = data["tca_distance"]
+        tca_utc = ts.tt_jd(data["tca_tt"]).utc_strftime("%Y-%m-%d %H:%M:%S UTC")
+        sev, col = risk_level(collision_probability_isotropic(tca_dist, sigma_km, hbr_km))
+        tca_tplus = (data["tca_ms"] - data["times"][0]) / 60000
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("TCA Time", tca_utc)
+        m2.metric("Min. Distance", f"{tca_dist:.3f} km")
+        m3.metric("TCA @ T+", f"{tca_tplus:.1f} min")
+        m4.metric("Risk Level", sev)
+        components.html(live_sim_html(data, show_orbits, show_tca), height=820, scrolling=False)
 
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("TCA Time", tca_utc)
-            m2.metric("Min. Distance", f"{tca_dist:.3f} km")
-            m3.metric("TCA @ T+", f"{tca_tplus} min")
-            m4.metric("Risk Level", sev)
-            st.info("💡 Use the **[🎯 GO TO TCA]** button to jump directly to the closest approach! Hover over the red diamond at TCA for exact metrics.")
-            st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": False})
-
-            st.markdown("**📊 Distance Profile**")
-            t_ax = (jd_arr - jd_arr[0]) * 24.0
-            fig_dp = go.Figure()
-            fig_dp.add_hline(y=hbr_km, line=dict(color="#ff2b4d", dash="dot"), annotation_text=f"HBR ({hbr_km * 1000:.0f} m)")
-            fig_dp.add_trace(go.Scatter(x=t_ax, y=dists, mode="lines", line=dict(color="#00c8ff", width=1.5), fill="tozeroy", fillcolor="rgba(0,200,255,.04)"))
-            fig_dp.add_trace(go.Scatter(x=[t_ax[tca_idx]], y=[tca_dist], mode="markers+text", marker=dict(color="#ff2b4d", size=10), text=[f"TCA {tca_dist:.1f} km"], textfont=dict(size=10, color="#ff2b4d"), textposition="top right", showlegend=False))
-            fig_dp.update_layout(**DARK, height=280, xaxis=dict(title="Time (hours)", gridcolor="#1a2740"), yaxis=dict(title="Distance (km)", gridcolor="#1a2740"), margin=dict(l=10, r=10, t=30, b=10))
-            st.plotly_chart(fig_dp, use_container_width=True, config={"displayModeBar": False})
+        st.markdown("**📊 Distance Profile**")
+        t_ax = (np.array(data["times"]) - data["times"][0]) / 3600000
+        fig_dp = go.Figure()
+        fig_dp.add_hline(y=hbr_km, line=dict(color="#ff2b4d", dash="dot"), annotation_text=f"HBR ({hbr_km * 1000:.0f} m)")
+        fig_dp.add_trace(go.Scatter(x=t_ax, y=data["distances"], mode="lines", line=dict(color="#00c8ff", width=1.5), fill="tozeroy", fillcolor="rgba(0,200,255,.04)"))
+        fig_dp.add_trace(go.Scatter(x=[tca_tplus / 60], y=[tca_dist], mode="markers+text", marker=dict(color="#ff2b4d", size=10), text=[f"TCA {tca_dist:.1f} km"], textfont=dict(size=10, color="#ff2b4d"), textposition="top right", showlegend=False))
+        fig_dp.update_layout(**DARK, height=280, xaxis=dict(title="Time (hours)", gridcolor="#1a2740"), yaxis=dict(title="Distance (km)", gridcolor="#1a2740"), margin=dict(l=10, r=10, t=30, b=10))
+        st.plotly_chart(fig_dp, use_container_width=True, config={"displayModeBar": False})
     else:
         st.info("👆 Configure and press GENERATE SIMULATION to start the encounter animation.")
 
