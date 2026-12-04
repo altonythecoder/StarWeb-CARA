@@ -1,6 +1,6 @@
 # 🌌 StarWeb-CARA: Conjunction Assessment and Collision Risk Analysis
 
-![StarWeb-CARA Interface](ui.png)
+![StarWeb-CARA Live Simulation Interface](ui.png)
 
 > *A Streamlit-based web application for Low Earth Orbit (LEO) conjunction screening, collision probability ($P_c$) modeling, fragmentation consequence estimation, and interactive 3D encounter visualization.*
 
