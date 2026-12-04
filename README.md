@@ -4,8 +4,7 @@
 
 > *A Streamlit-based web application for Low Earth Orbit (LEO) conjunction screening, collision probability ($P_c$) modeling, fragmentation consequence estimation, and interactive 3D encounter visualization.*
 
-[![Watch on YouTube](https://img.shields.io/badge/YouTube-Watch-red?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/watch?v=P0G6nb2qoJs)
-
+[![Watch StarWeb-CARA Demo on YouTube](https://img.youtube.com/vi/KmHKbqzTG-4/maxresdefault.jpg)](https://www.youtube.com/watch?v=KmHKbqzTG-4)
 ---
 
 ## 🎓 Academic Context & Credits
